@@ -1,0 +1,64 @@
+services:
+  localstack:
+    image: localstack/localstack:latest
+    container_name: localstack-outbox
+    ports:
+      - "4566:4566"
+    environment:
+      - LOCALSTACK_AUTH_TOKEN=${LOCALSTACK_TOKEN}
+      - SERVICES=kinesis
+      - AWS_DEFAULT_REGION=us-east-1
+      - AWS_ACCESS_KEY_ID=test
+      - AWS_SECRET_ACCESS_KEY=test
+      - DEBUG=1
+    volumes:
+      - localstack_data:/var/lib/localstack
+      # - ./scripts:/etc/localstack/init/ready.d:Z # to exec scripts in startup
+      - "/var/run/docker.sock:/var/run/docker.sock"
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: postgres
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_DB: appdb
+      POSTGRES_USER: appuser
+      POSTGRES_PASSWORD: apppassword
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/sql/create.sql:/docker-entrypoint-initdb.d/init.sql:Z #suffix z + chmod +x to exec in SELinux
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U appuser -d appdb"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  localstack_data:
+  postgres_data:
+
+# prometheus:
+#   image: prom/prometheus:v3.5.0
+#   container_name: prometheus-tweetsfile
+#   ports:
+#     - "9090:9090"
+#   command:
+#     - "--config.file=/etc/prometheus/prometheus.yml"
+#   volumes:
+#     - ./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro,Z
+#   extra_hosts:
+#     - "host.docker.internal:host-gateway"
+
+# grafana:
+#   image: grafana/grafana:12.1.1
+#   container_name: grafana-tweetsfile
+#   ports:
+#     - "3000:3000"
+#   environment:
+#     - GF_SECURITY_ADMIN_USER=admin
+#     - GF_SECURITY_ADMIN_PASSWORD=admin
+#   volumes:
+#     - ./observability/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro,Z
+#     - ./observability/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro,Z
+#     - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro,Z

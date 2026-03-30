@@ -1,0 +1,9 @@
+// example of json send
+{
+  "event_id": "8a2f3a0d-0e72-4e56-a2fc-2da3d3d65dc2",
+  "idempotency_key": "order-created:df0fbf6d-8a5e-4dc0-bf0e-7f285747878f",
+  "event_type": "OrderCreated",
+  "order_id": "df0fbf6d-8a5e-4dc0-bf0e-7f285747878f",
+  "customer_id": "c1",
+  "amount": 99.90
+}
