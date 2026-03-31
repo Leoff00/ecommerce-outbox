@@ -34,31 +34,31 @@ services:
       timeout: 3s
       retries: 5
 
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    container_name: prometheus-outbox
+    ports:
+      - "9090:9090"
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+    volumes:
+      - ./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro,Z
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  grafana:
+    image: grafana/grafana:12.1.1
+    container_name: grafana-outbox
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+    volumes:
+      - ./observability/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro,Z
+      - ./observability/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro,Z
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro,Z
+
 volumes:
   localstack_data:
   postgres_data:
-
-# prometheus:
-#   image: prom/prometheus:v3.5.0
-#   container_name: prometheus-tweetsfile
-#   ports:
-#     - "9090:9090"
-#   command:
-#     - "--config.file=/etc/prometheus/prometheus.yml"
-#   volumes:
-#     - ./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro,Z
-#   extra_hosts:
-#     - "host.docker.internal:host-gateway"
-
-# grafana:
-#   image: grafana/grafana:12.1.1
-#   container_name: grafana-tweetsfile
-#   ports:
-#     - "3000:3000"
-#   environment:
-#     - GF_SECURITY_ADMIN_USER=admin
-#     - GF_SECURITY_ADMIN_PASSWORD=admin
-#   volumes:
-#     - ./observability/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro,Z
-#     - ./observability/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro,Z
-#     - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro,Z

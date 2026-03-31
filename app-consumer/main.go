@@ -6,32 +6,90 @@ import (
 	"log"
 	"os"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/kinesis"
+	"github.com/aws/aws-sdk-go-v2/service/kinesis/types"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/leoff00/ecommerce-outbox/internal/observability"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 type OrderCreatedEvent struct {
 	EventID        string  `json:"event_id"`
 	IdempotencyKey string  `json:"idempotency_key"`
-	EventType      string  `json:"event_type"`
 	OrderID        string  `json:"order_id"`
 	CustomerID     string  `json:"customer_id"`
 	Amount         float64 `json:"amount"`
 }
 
+const (
+	defaultConsumerWorkers = 10
+
+	stmtInsertProcessedEvent = "consumer_insert_processed_event"
+	stmtInsertBillingOrder   = "consumer_insert_billing_order"
+)
+
+var (
+	consumerSuccessCount uint64
+	consumerErrorCount   uint64
+
+	consumerEventsProcessedSuccessTotal = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Name: "consumer_events_processed_success_total",
+			Help: "Quantidade de eventos consumidos com sucesso.",
+		},
+	)
+	consumerEventsProcessedErrorTotal = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Name: "consumer_events_processed_error_total",
+			Help: "Quantidade de erros ao consumir um evento.",
+		},
+	)
+	consumerEventErrorPercentage = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "consumer_event_error_percentage",
+			Help: "Percentual acumulado de erro ao consumir eventos.",
+		},
+	)
+	consumerDuplicateEventsTotal = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Name: "consumer_duplicate_events_total",
+			Help: "Total de eventos duplicados ignorados pelo consumidor.",
+		},
+	)
+	consumerRecordProcessingDuration = prometheus.NewHistogram(
+		prometheus.HistogramOpts{
+			Name:    "consumer_record_processing_seconds",
+			Help:    "Tempo para processar um registro consumido.",
+			Buckets: prometheus.DefBuckets,
+		},
+	)
+)
+
 func main() {
 	ctx := context.Background()
+	observability.MustRegister(
+		consumerEventsProcessedSuccessTotal,
+		consumerEventsProcessedErrorTotal,
+		consumerEventErrorPercentage,
+		consumerDuplicateEventsTotal,
+		consumerRecordProcessingDuration,
+	)
+	observability.StartMetricsServer(getEnv("METRICS_ADDR", ":2114"))
 
 	db := mustOpenDB(ctx)
 	defer db.Close()
 
 	kinesisClient := mustNewKinesisClient(ctx)
 	streamName := getEnv("KINESIS_STREAM", "orders-events")
+	workerCount := getEnvAsInt("CONSUMER_WORKERS", defaultConsumerWorkers)
 
 	shardID, err := getFirstShard(ctx, kinesisClient, streamName)
 	if err != nil {
@@ -48,19 +106,23 @@ func main() {
 	for {
 		out, err := kinesisClient.GetRecords(ctx, &kinesis.GetRecordsInput{
 			ShardIterator: aws.String(iterator),
-			Limit:         aws.Int32(100),
+			Limit:         aws.Int32(1000),
 		})
 		if err != nil {
-			log.Printf("get records error: %v", err)
+			log.Printf("ERROR: failed to fetch records: %v", err)
 			time.Sleep(2 * time.Second)
 			continue
 		}
 
-		for _, record := range out.Records {
-
-			if err := handleRecord(ctx, db, record.Data); err != nil {
-				log.Printf("handle record error: %v", err)
-			}
+		successCount, duplicateCount, errorCount := processRecordsConcurrently(ctx, db, out.Records, workerCount)
+		if len(out.Records) > 0 {
+			log.Printf(
+				"INFO: consumer batch processed fetched=%d success=%d duplicates=%d errors=%d",
+				len(out.Records),
+				successCount,
+				duplicateCount,
+				errorCount,
+			)
 		}
 
 		if out.NextShardIterator != nil {
@@ -73,42 +135,138 @@ func main() {
 	}
 }
 
-func handleRecord(ctx context.Context, db *pgxpool.Pool, raw []byte) error {
+type recordResult struct {
+	err       error
+	duplicate bool
+	processed bool
+}
+
+func processRecordsConcurrently(
+	ctx context.Context,
+	db *pgxpool.Pool,
+	records []types.Record,
+	workers int,
+) (int, int, int) {
+	if len(records) == 0 {
+		return 0, 0, 0
+	}
+
+	if workers <= 0 {
+		workers = 1
+	}
+
+	if workers > len(records) {
+		workers = len(records)
+	}
+
+	jobs := make(chan []byte, len(records))
+	results := make(chan recordResult, len(records))
+	var wg sync.WaitGroup
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+
+			for raw := range jobs {
+				results <- handleRecord(ctx, db, raw)
+			}
+		}()
+	}
+
+	for _, record := range records {
+		jobs <- record.Data
+	}
+	close(jobs)
+
+	wg.Wait()
+	close(results)
+
+	successCount := 0
+	duplicateCount := 0
+	errorCount := 0
+
+	for result := range results {
+		switch {
+		case result.err != nil:
+			errorCount++
+			consumerEventsProcessedErrorTotal.Inc()
+			atomic.AddUint64(&consumerErrorCount, 1)
+			log.Printf("ERROR: failed to process event: %v", result.err)
+		case result.duplicate:
+			duplicateCount++
+			consumerDuplicateEventsTotal.Inc()
+		case result.processed:
+			successCount++
+			consumerEventsProcessedSuccessTotal.Inc()
+			atomic.AddUint64(&consumerSuccessCount, 1)
+		}
+	}
+
+	updateConsumerErrorPercentage()
+
+	return successCount, duplicateCount, errorCount
+}
+
+func handleRecord(ctx context.Context, db *pgxpool.Pool, raw []byte) recordResult {
+	startedAt := time.Now()
 	var event OrderCreatedEvent
 	if err := json.Unmarshal(raw, &event); err != nil {
-		return err
+		return recordResult{err: err}
 	}
 
 	tx, err := db.Begin(ctx)
 	if err != nil {
-		return err
+		return recordResult{err: err}
 	}
-	defer tx.Rollback(ctx)
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		_ = tx.Rollback(ctx)
+	}()
 
-	cmd, err := tx.Exec(ctx, `
-		INSERT INTO processed_events (event_id, idempotency_key)
-		VALUES ($1, $2)
-		ON CONFLICT DO NOTHING
-	`, event.EventID, event.IdempotencyKey)
+	cmd, err := tx.Exec(ctx, stmtInsertProcessedEvent, event.EventID, event.IdempotencyKey)
 	if err != nil {
-		return err
+		return recordResult{err: err}
 	}
 
 	if cmd.RowsAffected() == 0 {
-		log.Printf("duplicate event ignored: %s", event.IdempotencyKey)
-		return tx.Commit(ctx)
+		consumerRecordProcessingDuration.Observe(time.Since(startedAt).Seconds())
+		if err := tx.Commit(ctx); err != nil {
+			return recordResult{err: err}
+		}
+		committed = true
+		return recordResult{duplicate: true}
 	}
 
-	_, err = tx.Exec(ctx, `
-		INSERT INTO billing_orders (order_id, customer_id, amount, status)
-		VALUES ($1, $2, $3, $4)
-		ON CONFLICT (order_id) DO NOTHING
-	`, event.OrderID, event.CustomerID, event.Amount, "CREATED")
+	_, err = tx.Exec(ctx, stmtInsertBillingOrder, event.OrderID, event.CustomerID, event.Amount, "CREATED")
 	if err != nil {
-		return err
+		return recordResult{err: err}
 	}
 
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return recordResult{err: err}
+	}
+	committed = true
+
+	consumerRecordProcessingDuration.Observe(time.Since(startedAt).Seconds())
+
+	return recordResult{processed: true}
+}
+
+func updateConsumerErrorPercentage() {
+	success := atomic.LoadUint64(&consumerSuccessCount)
+	errors := atomic.LoadUint64(&consumerErrorCount)
+	total := success + errors
+
+	if total == 0 {
+		consumerEventErrorPercentage.Set(0)
+		return
+	}
+
+	consumerEventErrorPercentage.Set((float64(errors) / float64(total)) * 100)
 }
 
 func getFirstShard(ctx context.Context, client *kinesis.Client, streamName string) (string, error) {
@@ -144,7 +302,32 @@ func mustOpenDB(ctx context.Context) *pgxpool.Pool {
 
 	dsn := "postgres://" + user + ":" + password + "@" + host + ":" + strconv.Itoa(port) + "/" + dbname + "?sslmode=disable"
 
-	db, err := pgxpool.New(ctx, dsn)
+	config, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		log.Fatalf("db connection error: %v", err)
+	}
+
+	config.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		if _, err := conn.Prepare(ctx, stmtInsertProcessedEvent, `
+			INSERT INTO processed_events (event_id, idempotency_key)
+			VALUES ($1, $2)
+			ON CONFLICT DO NOTHING
+		`); err != nil {
+			return err
+		}
+
+		if _, err := conn.Prepare(ctx, stmtInsertBillingOrder, `
+			INSERT INTO billing_orders (order_id, customer_id, amount, status)
+			VALUES ($1, $2, $3, $4)
+			ON CONFLICT (order_id) DO NOTHING
+		`); err != nil {
+			return err
+		}
+
+		return nil
+	}
+
+	db, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {
 		log.Fatalf("db connection error: %v", err)
 	}
@@ -182,4 +365,18 @@ func getEnv(key, fallback string) string {
 		return fallback
 	}
 	return v
+}
+
+func getEnvAsInt(key string, fallback int) int {
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback
+	}
+
+	value, err := strconv.Atoi(v)
+	if err != nil {
+		return fallback
+	}
+
+	return value
 }

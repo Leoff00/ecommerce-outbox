@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS outbox_events (
     idempotency_key TEXT NOT NULL UNIQUE,
     payload JSONB NOT NULL,
     published BOOLEAN NOT NULL DEFAULT FALSE,
+    processing BOOLEAN NOT NULL DEFAULT FALSE,
     created_at TIMESTAMP NOT NULL DEFAULT NOW(),
     published_at TIMESTAMP NULL
 );
@@ -33,3 +34,4 @@ CREATE TABLE IF NOT EXISTS processed_events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox_events (published, created_at);
+CREATE INDEX IF NOT EXISTS idx_outbox_claimable ON outbox_events (published, processing, created_at);

@@ -1,0 +1,11 @@
+apiVersion: 1
+
+providers:
+  - name: Ecommerce Outbox
+    orgId: 1
+    folder: Ecommerce Outbox
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 10
+    options:
+      path: /var/lib/grafana/dashboards

@@ -32,6 +32,9 @@ go.work
 ### Terraform ###
 # Local .terraform directories
 **/.terraform/*
+/infra/terraform/.terraform/.terraform.lock.hcl
+
+TODO.md
 
 # .tfstate files
 *.tfstate
@@ -65,3 +68,6 @@ override.tf.json
 **/.terraform
 .terraformrc
 terraform.rc
+
+
+.agents

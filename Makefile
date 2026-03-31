@@ -24,6 +24,9 @@ consumer:
 run-infra: deploy-infra run-tf
 
 create-req:
-	sh scripts/request.sh
+	sh scripts/requests/request.sh
+
+stress:
+	sh scripts/requests/load-test.sh
 
 .PHONY: deploy-infra tf-plan tf-apply run-infra run-app
